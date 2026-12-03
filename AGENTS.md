@@ -56,7 +56,8 @@
   LiteLLM gateway (`https://alchoholpad-litellm.hf.space/v1`, key in Render env `LITELLM_API_KEY`,
   `api_type: openai`, `reasoning_effort: low`) since 2026-10-26 — mirroring dailybnp's live lane.
   The opencode zen free lane (`mimo` / `mimo-v2.6-flash-free`) suffered rate-limiting/exhaustion
-  LiteLLM gateway (https://alchoholpad-litellm.hf.space/v1, key in Render env LITELLM_API_KEY, easoning_effort: low).
+  LiteLLM gateway (https://alchoholpad-litellm.hf.space/v1, key in Render env LITELLM_API_KEY, 
+easoning_effort: low).
   Groq gpt-oss-120b hit 6k TPM cooldowns with agent tool definitions; Gemini 2.5 Flash has 1M TPM headroom.
 - Vision describer (2026-11-06): switched from opencode zen free tier (opencode.ai/zen/v1, mimo-v2.6-flash-free
   with zengate envelope) to the LiteLLM gateway (https://alchoholpad-litellm.hf.space/v1, gemini-2.5-flash,
@@ -341,7 +342,7 @@ free-compute gate (~2026-10-18). All free tier.
 ### Lumen keepalive redundancy (2026-09-28)
 
 Lumen is on Render's **Free** plan, so it must have independent external HTTP
-keepalives. The canonical target is `https://lumen-sg.onrender.com/api/health`
+keepalives. The canonical target is `https://lumen-sg-cldi.onrender.com/api/health`
 (re-pointed 2026-10-16 from lumen-aqyl; not the local `127.0.0.1:8791` bridge
 used by the Messenger cookie-health tool). Side effect worth keeping: the two
 keepalives hitting lumen-sg every 5/10 min also stop the free instance's
