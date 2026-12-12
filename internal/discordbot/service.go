@@ -265,6 +265,16 @@ func (s *Service) newSession() (*discordgo.Session, error) {
 		return nil, fmt.Errorf("create Discord session: %w", err)
 	}
 
+	// NEVER let discordgo retry 429s itself: RequestWithLockedBucket
+	// recurses unbounded on rate-limit (same sequence number), each
+	// frame holding http2 buffers. When Discord rate-limits the Render
+	// egress IP, GET /gateway/bot inside Open() recursed for minutes
+	// at ~17MB/min until the 512Mi instance OOM-killed — and Open
+	// never returned, so the gateway looked wedged (pprof-proven
+	// 2026-12-13). With this off, a 429 fails Open fast with a real
+	// error and our own backoff loop owns the retry cadence.
+	session.ShouldRetryOnRateLimit = false
+
 	if s.cfg.DiscordUsesBotToken() {
 		session.Identify.Intents = discordgo.IntentsGuilds |
 			discordgo.IntentsGuildMessages |
