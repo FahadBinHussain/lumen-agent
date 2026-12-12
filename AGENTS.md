@@ -1765,6 +1765,38 @@ fake outbox pairs through the real bnp route:
   2026-11-13 halt still needed one fresh-cookie upload; the keeper only
   stops the NEXT death from the same staleness cause.
 
+## Discord 429 recursion = the OOM memory bomb (2026-12-13)
+
+- **Symptom**: process OOM-killed at 512Mi every few hours/days (Dec 9 x4,
+  Dec 12 x3+), Discord permanently `connected:false`, restarts looked like
+  spin-downs. GOMEMLIMIT only delayed it.
+- **Root cause (pprof-proven)**: Discord rate-limits the Render egress IP
+  (`GET /api/v9/gateway` -> 429). discordgo's `RequestWithLockedBucket`
+  retries 429 by **unbounded recursion** (same sequence number) when
+  `ShouldRetryOnRateLimit=true` (the default), each frame holding http2
+  buffers: ~17MB/min heap growth inside `Session.Open()` -> `Gateway()`,
+  Open never returns, watchdog Close blocks on the session mutex. Heap
+  15MB -> 377MB in ~13 minutes.
+- **Fix**: `session.ShouldRetryOnRateLimit = false` in `newSession()`
+  (commit 5d318ac) — 429 fails Open fast, the Run/watchdog backoff loops
+  own retry cadence, fresh session per attempt (`openGateway`, 60s
+  timeout, abandoned sessions never Closed). Heap flat at ~17MB after.
+- **Diagnosis tools left in place**: `/api/health` carries `memory`
+  (heap/sys/goroutines) + `discord_detail.last_error`;
+  `/api/debug/pprof/{heap,goroutine,allocs}` is secret-gated (bridge
+  notifications secret, `?gc=1` forces GC first). Diff two heap profiles
+  minutes apart with `go tool pprof -base` to name a grower.
+- **Bridge secret trap**: `ELEMENT_ORION_BRIDGE_NOTIFICATIONS_SECRET`
+  was unset in Render env until 2026-12-13, and `authenticated()`
+  returns true when the secret is empty — notifications, cookie upload
+  and WhatsApp send endpoints were open to the internet. The same env
+  var feeds notify's webhook token, so setting it wires both sides.
+  Never unset it.
+- **Discord from Render IP stays 429'd** even with the leak fixed; the
+  durable cure is home-IP egress (exit node) like messenger/whatsapp,
+  or waiting out the limit. GOMEMLIMIT=340MiB (tailscaled shares the
+  512Mi container budget).
+
 Upstream is `PUT-Request/Element-Orion` (canonical as of 2026-09-04; the old
 path `eli32-vlc/lumen-agent` redirects — the author moved all their projects
 into the new `PUT Request` org that day and restored the original
