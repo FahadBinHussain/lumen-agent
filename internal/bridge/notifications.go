@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -112,6 +113,18 @@ func (s *Service) serveHTTP(ctx context.Context) error {
 				detail["last_error"] = lastErr
 			}
 			payload["discord_detail"] = detail
+		}
+		// memory rides along so the OOM leak hunt (2026-12-12: killed at
+		// 512Mi even with GOMEMLIMIT set — tailscaled shares the container
+		// budget) has numbers without needing log access.
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		payload["memory"] = map[string]interface{}{
+			"heap_alloc_mb": ms.HeapAlloc / 1024 / 1024,
+			"heap_sys_mb":   ms.HeapSys / 1024 / 1024,
+			"sys_mb":        ms.Sys / 1024 / 1024,
+			"goroutines":    runtime.NumGoroutine(),
+			"num_gc":        ms.NumGC,
 		}
 		json.NewEncoder(w).Encode(payload)
 	})

@@ -579,7 +579,11 @@ func (s *Service) Run(ctx context.Context) error {
 			return nil
 		case <-time.After(backoff):
 		}
-		if backoff < 2*time.Minute {
+		// cap at 10m, not 2m: every timed-out attempt abandons a session
+		// whose Open goroutine leaks until the network returns, so a
+		// fast retry loop against a dead gateway is a slow memory leak
+		// on a 512Mi instance (OOM-killed 2026-12-12).
+		if backoff < 10*time.Minute {
 			backoff *= 2
 		}
 	}
