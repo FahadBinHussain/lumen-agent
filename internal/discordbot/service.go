@@ -90,8 +90,11 @@ type Service struct {
 	backgroundNotificationBatches map[string]*backgroundNotificationBatch
 	batchMu                       sync.Mutex
 
-	connMu    sync.RWMutex
-	connected bool
+	connMu     sync.RWMutex
+	connected  bool
+	connSince  time.Time // when connected last changed state
+	reconnects int       // watchdog-forced gateway cycles
+	lastErr    string    // last gateway open/identity error, for /api/health
 
 	// persistenceToucher, when set, is called after state-changing disk
 	// writes (session persist, memory shard append) so external snapshot
@@ -253,6 +256,9 @@ func (s *Service) setConnected(connected bool) {
 	s.connMu.Lock()
 	changed := s.connected != connected
 	s.connected = connected
+	if changed {
+		s.connSince = time.Now()
+	}
 	s.connMu.Unlock()
 	if changed {
 		// stdout, not just the audit file: a silent discord outage
@@ -267,6 +273,67 @@ func (s *Service) IsConnected() bool {
 	s.connMu.RLock()
 	defer s.connMu.RUnlock()
 	return s.connected
+}
+
+// DiscordHealth exposes gateway state for /api/health so a wedged discord
+// connection is diagnosable without platform logs (the Render logs API
+// intermittently drops app lines — 2026-12-12 discord was false for days
+// with zero visible log output).
+func (s *Service) DiscordHealth() (connected bool, since time.Time, reconnects int, lastErr string) {
+	s.connMu.RLock()
+	defer s.connMu.RUnlock()
+	return s.connected, s.connSince, s.reconnects, s.lastErr
+}
+
+func (s *Service) setLastErr(err error) {
+	s.connMu.Lock()
+	if err != nil {
+		s.lastErr = err.Error()
+	}
+	s.connMu.Unlock()
+}
+
+// runGatewayWatchdog force-cycles the gateway session when it stays
+// disconnected: discordgo's internal reconnect can wedge silently (socket
+// open, Ready never fires), and only a Close+Open unsticks it.
+func (s *Service) runGatewayWatchdog(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		connected, since, _, _ := s.DiscordHealth()
+		if connected || since.IsZero() || time.Since(since) < 3*time.Minute {
+			continue
+		}
+		log.Printf("discord: gateway disconnected for %s, force-cycling session", time.Since(since).Round(time.Second))
+		s.connMu.Lock()
+		s.reconnects++
+		s.connSince = time.Now()
+		s.connMu.Unlock()
+		_ = s.discord.Close()
+		backoff := 5 * time.Second
+		for {
+			err := s.discord.Open()
+			if err == nil {
+				log.Printf("discord: gateway reopened by watchdog")
+				break
+			}
+			s.setLastErr(err)
+			log.Printf("discord: watchdog reopen failed: %v (retrying in %s)", err, backoff)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 2*time.Minute {
+				backoff *= 2
+			}
+		}
+	}
 }
 
 // SendPlainText posts a plain message to a channel, used by the bridge health
@@ -361,12 +428,16 @@ func (s *Service) Run(ctx context.Context) error {
 	// with backoff (2026-12-12: process flapped on OOM and discord stayed
 	// silently disconnected; a hard return here would have crash-looped
 	// every platform instead).
+	s.connMu.Lock()
+	s.connSince = time.Now()
+	s.connMu.Unlock()
 	backoff := 5 * time.Second
 	for {
 		err := s.discord.Open()
 		if err == nil {
 			break
 		}
+		s.setLastErr(err)
 		log.Printf("discord: open gateway failed: %v (retrying in %s)", err, backoff)
 		select {
 		case <-ctx.Done():
@@ -379,9 +450,11 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer s.shutdown()
 	log.Printf("discord: gateway open")
+	go s.runGatewayWatchdog(ctx)
 
 	user, err := s.discord.User("@me")
 	if err != nil {
+		s.setLastErr(err)
 		log.Printf("discord: fetch identity failed: %v (continuing without command sync)", err)
 	} else {
 		s.mu.Lock()

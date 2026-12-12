@@ -97,6 +97,22 @@ func (s *Service) serveHTTP(ctx context.Context) error {
 				payload["messenger_error"] = authErr
 			}
 		}
+		if detailer, ok := s.discord.(interface {
+			DiscordHealth() (bool, time.Time, int, string)
+		}); ok {
+			connected, since, reconnects, lastErr := detailer.DiscordHealth()
+			detail := map[string]interface{}{
+				"connected":  connected,
+				"reconnects": reconnects,
+			}
+			if !since.IsZero() {
+				detail["since"] = since.UTC().Format(time.RFC3339)
+			}
+			if lastErr != "" {
+				detail["last_error"] = lastErr
+			}
+			payload["discord_detail"] = detail
+		}
 		json.NewEncoder(w).Encode(payload)
 	})
 
