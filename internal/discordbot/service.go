@@ -70,6 +70,12 @@ const (
 type Service struct {
 	cfg          config.Config
 	runner       *agent.Runner
+	gatewayToken string
+	// discord is the current gateway session, swapped for a fresh one on
+	// every (re)connect — see openGateway for why a session is never
+	// reused after a failed/wedged Open. Guarded by discordMu; always go
+	// through session()/setSession(), never read the field directly.
+	discordMu    sync.RWMutex
 	discord      *discordgo.Session
 	audit        *auditlog.Logger
 	sandboxes    tools.SandboxManager
@@ -195,24 +201,10 @@ func New(cfg config.Config, runner *agent.Runner, audit *auditlog.Logger, sandbo
 		return nil, err
 	}
 
-	session, err := discordgo.New(gatewayToken)
-	if err != nil {
-		return nil, fmt.Errorf("create Discord session: %w", err)
-	}
-
-	if cfg.DiscordUsesBotToken() {
-		session.Identify.Intents = discordgo.IntentsGuilds |
-			discordgo.IntentsGuildMessages |
-			discordgo.IntentsGuildMessageReactions |
-			discordgo.IntentsDirectMessages |
-			discordgo.IntentsDirectMessageReactions |
-			discordgo.IntentsMessageContent
-	}
-
 	service := &Service{
 		cfg:              cfg,
 		runner:           runner,
-		discord:          session,
+		gatewayToken:     gatewayToken,
 		audit:            audit,
 		sandboxes:        sandboxes,
 		allowedGuild:     make(map[string]struct{}, len(cfg.Discord.AllowedGuildIDs)),
@@ -228,25 +220,140 @@ func New(cfg config.Config, runner *agent.Runner, audit *auditlog.Logger, sandbo
 	runner.SetBackgroundTaskManager(service)
 	runner.SetScheduledWakeupManager(service)
 
-	session.AddHandler(service.handleInteractionCreate)
-	session.AddHandler(service.handleMessageCreate)
-	session.AddHandler(service.handleMessageReactionAdd)
+	// Install an initial (never-opened) session so REST callers
+	// (SendPlainText, ListChannels, health alerts) behave exactly as
+	// before while the gateway is still connecting. openGateway swaps in
+	// a fresh session on every successful connect; this one is simply
+	// abandoned then, its handlers never fire.
+	session, err := service.newSession()
+	if err != nil {
+		return nil, err
+	}
+	service.setSession(session)
+
+	return service, nil
+}
+
+// session returns the current gateway session (nil only before New
+// installs the initial one).
+func (s *Service) session() *discordgo.Session {
+	s.discordMu.RLock()
+	defer s.discordMu.RUnlock()
+	return s.discord
+}
+
+func (s *Service) setSession(sess *discordgo.Session) {
+	s.discordMu.Lock()
+	s.discord = sess
+	s.discordMu.Unlock()
+}
+
+// isCurrentSession is the stale-session guard: every handler checks it so
+// an abandoned session (timed-out Open that later unblocks, or a replaced
+// session discordgo auto-reconnected) can never double-handle messages or
+// flip the connected state after a newer session took over.
+func (s *Service) isCurrentSession(sess *discordgo.Session) bool {
+	return sess != nil && sess == s.session()
+}
+
+// newSession builds a fresh discordgo session with intents and handlers.
+// A new one is built for every connect attempt — sessions are never
+// reused after a failed Open (see openGateway).
+func (s *Service) newSession() (*discordgo.Session, error) {
+	session, err := discordgo.New(s.gatewayToken)
+	if err != nil {
+		return nil, fmt.Errorf("create Discord session: %w", err)
+	}
+
+	if s.cfg.DiscordUsesBotToken() {
+		session.Identify.Intents = discordgo.IntentsGuilds |
+			discordgo.IntentsGuildMessages |
+			discordgo.IntentsGuildMessageReactions |
+			discordgo.IntentsDirectMessages |
+			discordgo.IntentsDirectMessageReactions |
+			discordgo.IntentsMessageContent
+	}
+
+	session.AddHandler(func(sess *discordgo.Session, ev *discordgo.InteractionCreate) {
+		if s.isCurrentSession(sess) {
+			s.handleInteractionCreate(sess, ev)
+		}
+	})
+	session.AddHandler(func(sess *discordgo.Session, ev *discordgo.MessageCreate) {
+		if s.isCurrentSession(sess) {
+			s.handleMessageCreate(sess, ev)
+		}
+	})
+	session.AddHandler(func(sess *discordgo.Session, ev *discordgo.MessageReactionAdd) {
+		if s.isCurrentSession(sess) {
+			s.handleMessageReactionAdd(sess, ev)
+		}
+	})
 	// NOTE: discordgo handlers MUST take (session, event) — single-arg funcs
 	// are rejected at runtime ("Invalid handler type, will never be called").
 	// That exact bug lived here: Ready/Resumed never fired, so IsConnected()
 	// was permanently false — discord-dead alerts could never arm and every
 	// discord-bound notification was queued instead of sent. Found 2026-09-07.
-	session.AddHandler(func(_ *discordgo.Session, _ *discordgo.Ready) {
-		service.setConnected(true)
+	session.AddHandler(func(sess *discordgo.Session, _ *discordgo.Ready) {
+		if s.isCurrentSession(sess) {
+			s.setConnected(true)
+		}
 	})
-	session.AddHandler(func(_ *discordgo.Session, _ *discordgo.Resumed) {
-		service.setConnected(true)
+	session.AddHandler(func(sess *discordgo.Session, _ *discordgo.Resumed) {
+		if s.isCurrentSession(sess) {
+			s.setConnected(true)
+		}
 	})
-	session.AddHandler(func(_ *discordgo.Session, _ *discordgo.Disconnect) {
-		service.setConnected(false)
+	session.AddHandler(func(sess *discordgo.Session, _ *discordgo.Disconnect) {
+		if s.isCurrentSession(sess) {
+			s.setConnected(false)
+		}
 	})
 
-	return service, nil
+	return session, nil
+}
+
+// gatewayOpenTimeout bounds one connect attempt. A healthy Open finishes
+// in a couple of seconds; 60s is generous headroom for a slow network.
+const gatewayOpenTimeout = 60 * time.Second
+
+// openGateway connects a FRESH session and installs it as current on
+// success. It exists because discordgo's Open() has no read deadline: it
+// blocks in wsConn.ReadMessage() waiting for Hello/READY while holding
+// the session mutex, and Close() takes the same mutex — so a connect
+// into a network black-hole wedges that session object forever, with no
+// error and no way to interrupt or retry it (production, 2026-12-12:
+// gateway silently dead, watchdog Close+Open could never unstuck it).
+//
+// So: Open runs in a goroutine with a timeout. On timeout the session is
+// abandoned, never Closed (Close would block on the mutex forever); the
+// stuck goroutine leaks until the network returns or the process exits,
+// and the stale-session guard keeps it harmless if it ever unblocks
+// after a newer session took over. The caller retries with another
+// fresh session.
+func (s *Service) openGateway(ctx context.Context) error {
+	fresh, err := s.newSession()
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- fresh.Open() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return err
+		}
+		s.setSession(fresh)
+		// Open returns only after READY, so we are connected even if
+		// the Ready handler raced ahead of setSession and got dropped
+		// by the stale-session guard.
+		s.setConnected(true)
+		return nil
+	case <-time.After(gatewayOpenTimeout):
+		return fmt.Errorf("discord gateway open timed out after %s, session abandoned", gatewayOpenTimeout)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // setConnected tracks gateway connection state for the health watch
@@ -295,7 +402,14 @@ func (s *Service) setLastErr(err error) {
 
 // runGatewayWatchdog force-cycles the gateway session when it stays
 // disconnected: discordgo's internal reconnect can wedge silently (socket
-// open, Ready never fires), and only a Close+Open unsticks it.
+// open, Ready never fires), and only a fresh session unsticks it. The old
+// session is never Closed before its replacement is in — it may be wedged
+// inside Open holding the session mutex, and Close would block on that
+// mutex forever (see openGateway). After a successful cycle the old one
+// is closed in a goroutine: clean disconnect if it was merely
+// disconnected (so it doesn't hold a second gateway connection), harmless
+// leak if it was wedged. Either way the stale-session guard drops its
+// events, including the Disconnect that Close emits.
 func (s *Service) runGatewayWatchdog(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -314,13 +428,19 @@ func (s *Service) runGatewayWatchdog(ctx context.Context) {
 		s.reconnects++
 		s.connSince = time.Now()
 		s.connMu.Unlock()
-		_ = s.discord.Close()
+		old := s.session()
 		backoff := 5 * time.Second
 		for {
-			err := s.discord.Open()
+			err := s.openGateway(ctx)
 			if err == nil {
 				log.Printf("discord: gateway reopened by watchdog")
+				if old != nil && old != s.session() {
+					go func() { _ = old.Close() }()
+				}
 				break
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			s.setLastErr(err)
 			log.Printf("discord: watchdog reopen failed: %v (retrying in %s)", err, backoff)
@@ -340,10 +460,14 @@ func (s *Service) runGatewayWatchdog(ctx context.Context) {
 // watch to deliver cross-platform alerts; returns the discord message ID so
 // route fanouts can edit it in place later.
 func (s *Service) SendPlainText(channelID string, text string) (string, error) {
-	if s == nil || s.discord == nil {
+	if s == nil {
 		return "", fmt.Errorf("discord session not initialized")
 	}
-	msg, err := s.discord.ChannelMessageSend(channelID, text)
+	sess := s.session()
+	if sess == nil {
+		return "", fmt.Errorf("discord session not initialized")
+	}
+	msg, err := sess.ChannelMessageSend(channelID, text)
 	if err != nil {
 		return "", err
 	}
@@ -354,10 +478,14 @@ func (s *Service) SendPlainText(channelID string, text string) (string, error) {
 // PATCH message endpoint), used by the bridge route fanout to keep the
 // discord leg in sync with messenger edits.
 func (s *Service) EditPlainText(channelID string, messageID string, text string) error {
-	if s == nil || s.discord == nil {
+	if s == nil {
 		return fmt.Errorf("discord session not initialized")
 	}
-	_, err := s.discord.ChannelMessageEdit(channelID, messageID, text)
+	sess := s.session()
+	if sess == nil {
+		return fmt.Errorf("discord session not initialized")
+	}
+	_, err := sess.ChannelMessageEdit(channelID, messageID, text)
 	return err
 }
 
@@ -372,18 +500,22 @@ type ChannelInfo struct {
 // ListChannels returns every guild channel + DM channel the session can see,
 // used by the bridge /threads admin command.
 func (s *Service) ListChannels() ([]ChannelInfo, error) {
-	if s == nil || s.discord == nil {
+	if s == nil {
+		return nil, fmt.Errorf("discord session not initialized")
+	}
+	sess := s.session()
+	if sess == nil {
 		return nil, fmt.Errorf("discord session not initialized")
 	}
 	var out []ChannelInfo
 	guildNames := map[string]string{}
-	guilds, err := s.discord.UserGuilds(200, "", "", false)
+	guilds, err := sess.UserGuilds(200, "", "", false)
 	if err != nil {
 		return nil, fmt.Errorf("list guilds: %w", err)
 	}
 	for _, g := range guilds {
 		guildNames[g.ID] = g.Name
-		channels, err := s.discord.GuildChannels(g.ID)
+		channels, err := sess.GuildChannels(g.ID)
 		if err != nil {
 			continue
 		}
@@ -391,7 +523,7 @@ func (s *Service) ListChannels() ([]ChannelInfo, error) {
 			out = append(out, ChannelInfo{ID: ch.ID, Name: ch.Name, GuildID: g.ID, GuildName: g.Name})
 		}
 	}
-	for _, ch := range s.discord.State.PrivateChannels {
+	for _, ch := range sess.State.PrivateChannels {
 		name := ch.Name
 		if name == "" && len(ch.Recipients) > 0 {
 			name = ch.Recipients[0].Username
@@ -433,9 +565,12 @@ func (s *Service) Run(ctx context.Context) error {
 	s.connMu.Unlock()
 	backoff := 5 * time.Second
 	for {
-		err := s.discord.Open()
+		err := s.openGateway(ctx)
 		if err == nil {
 			break
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		s.setLastErr(err)
 		log.Printf("discord: open gateway failed: %v (retrying in %s)", err, backoff)
@@ -452,7 +587,7 @@ func (s *Service) Run(ctx context.Context) error {
 	log.Printf("discord: gateway open")
 	go s.runGatewayWatchdog(ctx)
 
-	user, err := s.discord.User("@me")
+	user, err := s.session().User("@me")
 	if err != nil {
 		s.setLastErr(err)
 		log.Printf("discord: fetch identity failed: %v (continuing without command sync)", err)
@@ -496,8 +631,19 @@ func (s *Service) shutdown() {
 
 	s.cancelAllSessions()
 	s.cancelAllBackgroundTasks()
-	if err := s.discord.Close(); err != nil {
-		s.audit.Write("error", "", map[string]any{"op": "close_discord", "error": err.Error()})
+	if sess := s.session(); sess != nil {
+		// Close in a goroutine with a timeout: it takes the same mutex a
+		// wedged Open holds forever, and shutdown must not hang on it.
+		done := make(chan error, 1)
+		go func() { done <- sess.Close() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				s.audit.Write("error", "", map[string]any{"op": "close_discord", "error": err.Error()})
+			}
+		case <-time.After(5 * time.Second):
+			s.audit.Write("error", "", map[string]any{"op": "close_discord", "error": "timed out after 5s, session abandoned"})
+		}
 	}
 }
 
@@ -596,22 +742,26 @@ func (s *Service) syncCommands() error {
 		},
 	}
 
+	sess := s.session()
+	if sess == nil {
+		return fmt.Errorf("discord session not initialized")
+	}
 	if s.cfg.Discord.AllowDirectMessages {
-		if _, err := s.discord.ApplicationCommandBulkOverwrite(applicationID, "", command); err != nil {
+		if _, err := sess.ApplicationCommandBulkOverwrite(applicationID, "", command); err != nil {
 			return fmt.Errorf("register global commands: %w", err)
 		}
 		// Clear guild-specific commands for allowed guilds to avoid duplicates when global commands are enabled
 		for _, guildID := range s.cfg.Discord.AllowedGuildIDs {
-			if _, err := s.discord.ApplicationCommandBulkOverwrite(applicationID, guildID, []*discordgo.ApplicationCommand{}); err != nil {
+			if _, err := sess.ApplicationCommandBulkOverwrite(applicationID, guildID, []*discordgo.ApplicationCommand{}); err != nil {
 				return fmt.Errorf("clear guild commands for %s: %w", guildID, err)
 			}
 		}
 	} else {
-		if _, err := s.discord.ApplicationCommandBulkOverwrite(applicationID, "", []*discordgo.ApplicationCommand{}); err != nil {
+		if _, err := sess.ApplicationCommandBulkOverwrite(applicationID, "", []*discordgo.ApplicationCommand{}); err != nil {
 			return fmt.Errorf("clear global commands: %w", err)
 		}
 		for _, guildID := range s.cfg.Discord.AllowedGuildIDs {
-			if _, err := s.discord.ApplicationCommandBulkOverwrite(applicationID, guildID, command); err != nil {
+			if _, err := sess.ApplicationCommandBulkOverwrite(applicationID, guildID, command); err != nil {
 				return fmt.Errorf("register guild command for %s: %w", guildID, err)
 			}
 		}
@@ -978,9 +1128,9 @@ func (s *Service) handleMessageReactionAdd(_ *discordgo.Session, reaction *disco
 	}
 
 	var msg *discordgo.Message
-	if s.discord != nil {
+	if sess := s.session(); sess != nil {
 		var err error
-		msg, err = s.discord.ChannelMessage(reaction.ChannelID, reaction.MessageID)
+		msg, err = sess.ChannelMessage(reaction.ChannelID, reaction.MessageID)
 		if err != nil && reaction.GuildID != "" {
 			return
 		}
@@ -1904,14 +2054,20 @@ func (s *Service) startTyping(channelID string) func() {
 		ticker := time.NewTicker(typingInterval)
 		defer ticker.Stop()
 
-		_ = s.discord.ChannelTyping(channelID)
+		// fetch the session per tick so typing follows gateway swaps
+		typing := func() {
+			if sess := s.session(); sess != nil {
+				_ = sess.ChannelTyping(channelID)
+			}
+		}
+		typing()
 
 		for {
 			select {
 			case <-stop:
 				return
 			case <-ticker.C:
-				_ = s.discord.ChannelTyping(channelID)
+				typing()
 			}
 		}
 	}()
@@ -1936,11 +2092,15 @@ func (s *Service) sendReply(prompt inboundPrompt, content string) error {
 		}
 	}
 
+	sess := s.session()
+	if sess == nil {
+		return fmt.Errorf("discord session not initialized")
+	}
 	for i, part := range parts {
 		if i > 0 {
 			time.Sleep(randomChunkPause())
 		}
-		_, err := s.discord.ChannelMessageSendComplex(prompt.ChannelID, &discordgo.MessageSend{
+		_, err := sess.ChannelMessageSendComplex(prompt.ChannelID, &discordgo.MessageSend{
 			Content:   part,
 			Reference: reference,
 			AllowedMentions: &discordgo.MessageAllowedMentions{
@@ -2051,7 +2211,12 @@ func (s *Service) respondToInteraction(interaction *discordgo.InteractionCreate,
 		flags = discordgo.MessageFlagsEphemeral
 	}
 
-	if err := s.discord.InteractionRespond(interaction.Interaction, &discordgo.InteractionResponse{
+	sess := s.session()
+	if sess == nil {
+		s.audit.Write("error", "", map[string]any{"op": "respond_interaction", "error": "discord session not initialized"})
+		return
+	}
+	if err := sess.InteractionRespond(interaction.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
 			Content: content,
@@ -2132,10 +2297,11 @@ func (s *Service) lookupChannelType(channelID string) (discordgo.ChannelType, bo
 		}
 	}
 
-	if s.discord == nil {
+	sess := s.session()
+	if sess == nil {
 		return discordgo.ChannelTypeGuildText, false
 	}
-	if state := s.discord.State; state != nil {
+	if state := sess.State; state != nil {
 		if channel, err := state.Channel(channelID); err == nil && channel != nil {
 			s.mu.Lock()
 			s.channelTypes[channelID] = channel.Type
@@ -2143,7 +2309,7 @@ func (s *Service) lookupChannelType(channelID string) (discordgo.ChannelType, bo
 			return channel.Type, true
 		}
 	}
-	channel, err := s.discord.Channel(channelID)
+	channel, err := sess.Channel(channelID)
 	if err != nil || channel == nil {
 		return discordgo.ChannelTypeGuildText, false
 	}

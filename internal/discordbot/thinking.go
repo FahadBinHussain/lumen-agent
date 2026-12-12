@@ -51,7 +51,11 @@ func (s *Service) startThinking(prompt inboundPrompt) *thinkingAnim {
 			GuildID:   prompt.GuildID,
 		}
 	}
-	msg, err := s.discord.ChannelMessageSendComplex(prompt.ChannelID, &discordgo.MessageSend{
+	sess := s.session()
+	if sess == nil {
+		return nil
+	}
+	msg, err := sess.ChannelMessageSendComplex(prompt.ChannelID, &discordgo.MessageSend{
 		Content:   "thinking.",
 		Reference: reference,
 		AllowedMentions: &discordgo.MessageAllowedMentions{
@@ -114,7 +118,11 @@ func (a *thinkingAnim) render(s *Service) {
 		if len(text) > previewMax {
 			text = text[:previewMax] + "..."
 		}
-		if _, err := s.discord.ChannelMessageEdit(a.channelID, a.messageID, text); err != nil {
+		sess := s.session()
+		if sess == nil {
+			return false
+		}
+		if _, err := sess.ChannelMessageEdit(a.channelID, a.messageID, text); err != nil {
 			return false
 		}
 		lastEdit = time.Now()
@@ -169,12 +177,16 @@ func (a *thinkingAnim) finish(s *Service, content string) bool {
 	}
 	a.once.Do(func() { close(a.stop) })
 
-	if !thinkingReplaceable(content) {
-		_ = s.discord.ChannelMessageDelete(a.channelID, a.messageID)
+	sess := s.session()
+	if sess == nil {
 		return false
 	}
-	if _, err := s.discord.ChannelMessageEdit(a.channelID, a.messageID, content); err != nil {
-		_ = s.discord.ChannelMessageDelete(a.channelID, a.messageID)
+	if !thinkingReplaceable(content) {
+		_ = sess.ChannelMessageDelete(a.channelID, a.messageID)
+		return false
+	}
+	if _, err := sess.ChannelMessageEdit(a.channelID, a.messageID, content); err != nil {
+		_ = sess.ChannelMessageDelete(a.channelID, a.messageID)
 		return false
 	}
 	return true
@@ -193,7 +205,9 @@ func (a *thinkingAnim) discard(s *Service) {
 		return
 	}
 	a.once.Do(func() { close(a.stop) })
-	_ = s.discord.ChannelMessageDelete(a.channelID, a.messageID)
+	if sess := s.session(); sess != nil {
+		_ = sess.ChannelMessageDelete(a.channelID, a.messageID)
+	}
 }
 
 // sendReplyWithAnim routes content through the thinking placeholder when one
