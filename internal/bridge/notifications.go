@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"time"
 
@@ -127,6 +128,27 @@ func (s *Service) serveHTTP(ctx context.Context) error {
 			"num_gc":        ms.NumGC,
 		}
 		json.NewEncoder(w).Encode(payload)
+	})
+	mux.HandleFunc("/api/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
+		// heap/goroutine profiles for the OOM leak hunt (2026-12-12:
+		// heap 323MB ten minutes after boot on a 512Mi instance).
+		// Stricter than authenticated(): a missing secret must never
+		// open this endpoint to the public internet.
+		secret, err := s.cfg.ResolveBridgeNotificationsSecret()
+		if err != nil || strings.TrimSpace(secret) == "" || !s.authenticated(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		name := strings.TrimPrefix(r.URL.Path, "/api/debug/pprof/")
+		if name != "heap" && name != "goroutine" && name != "allocs" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("gc") == "1" {
+			runtime.GC()
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_ = pprof.Lookup(name).WriteTo(w, 0)
 	})
 
 	server := &http.Server{
