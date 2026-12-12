@@ -596,6 +596,22 @@ on discord; heartbeat/dream/background prompts skip the animation entirely.
   (route fanout/BNP). Synthetic `otid_...` IDs are never recorded (a
   reaction always carries the real server ID). Reactions to messages sent
   before this deploy are ignored — the set only knows sends since boot.
+- **OOM flapping on the 512Mi free instance (found 2026-12-12)**: the
+  cldi service (srv-dc64c0h7lnhs73dvk8vg, dailybnp1978 account) was
+  OOM-killed repeatedly (Dec 9 x4, Dec 12 x3) — every restart looks like a
+  spin-down/cold start, platforms flap, and discord stayed
+  `connected=false` with ZERO discord lines in the Render logs (all
+  discord logging went to the audit file, never stdout). Diagnosis path:
+  service events API (`server_failed` + `oomKilled`) beats guessing from
+  health-check latency. Fixes: `GOMEMLIMIT=450MiB` Render env (Go GC
+  works harder instead of the kernel killing the process; env changes
+  need a deploy to apply), discord `setConnected`/gateway-open now
+  log.Printf to stdout, and `discordbot.Run` retries gateway Open with
+  backoff instead of returning an error that killed every platform.
+  Free-tier quota math: one always-on service ~730h/month fits the 750h
+  workspace quota; keep-alive pings (cron-job.org 8265305 10m +
+  UptimeRobot 804112595 5m) are what keep it awake — if the instance
+  "sleeps", check events for OOM before blaming the keep-alive jobs.
 - **Meta send without optimistic replace table (fixed 2026-10-26)**:
   When Meta delivers messages with complex URLs or sync transactions (e.g. `LSExecuteFirstBlockForSyncTransactionV4`),
   `resp.LSReplaceOptimsiticMessage` may be omitted in the immediate RPC reply even though `ExecuteTasks` succeeded (`err == nil`)

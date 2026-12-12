@@ -165,3 +165,35 @@ func TestParseFeedEntriesFiltersEpicAndAmazon(t *testing.T) {
 		t.Errorf("unexpected item title: %q", items[0].Title)
 	}
 }
+
+func TestParseFeedEntriesFiltersLoot(t *testing.T) {
+	sampleFeed := `<?xml version="1.0" encoding="utf-8"?>
+	<feed xmlns="http://www.w3.org/2005/Atom">
+		<entry>
+			<id>steam-game-1</id>
+			<title>Steam (Game, PC) - Cool Steam Game</title>
+			<link href="https://store.steampowered.com/app/12345/CoolGame/"/>
+			<category term="source:STEAM"/>
+			<category term="type:GAME"/>
+			<category term="platform:PC"/>
+			<content>Free to keep</content>
+		</entry>
+		<entry>
+			<id>steam-loot-2</id>
+			<title>Steam (Loot, PC) - Edge of Memories - Legacy Costume Pack</title>
+			<link href="https://store.steampowered.com/app/99999/CostumePack/"/>
+			<category term="source:STEAM"/>
+			<category term="type:LOOT"/>
+			<category term="platform:PC"/>
+			<content>Free DLC</content>
+		</entry>
+	</feed>`
+
+	items := parseFeedEntries(sampleFeed)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item (game only, loot filtered), got %d", len(items))
+	}
+	if items[0].Title != "Steam (Game, PC) - Cool Steam Game" {
+		t.Errorf("unexpected item title: %q", items[0].Title)
+	}
+}

@@ -365,6 +365,18 @@ func parseFeedEntries(xmlData string) []feedItem {
 		if strings.Contains(strings.ToLower(source), "amazon") {
 			continue
 		}
+		// Skip loot items (in-game items/DLC like costume packs): the user
+		// only wants free full games, not loot drops (2026-12-12).
+		isLoot := false
+		for _, c := range categories {
+			if strings.EqualFold(c, "type:LOOT") {
+				isLoot = true
+				break
+			}
+		}
+		if isLoot {
+			continue
+		}
 		// Skip Epic Games items from lootscraper: we poll Epic Games Store API directly
 		// with authoritative 0-cost verification and direct store links.
 		if strings.Contains(strings.ToLower(source), "epic") {

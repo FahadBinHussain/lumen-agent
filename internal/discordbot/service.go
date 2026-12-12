@@ -12,6 +12,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -250,8 +251,15 @@ func New(cfg config.Config, runner *agent.Runner, audit *auditlog.Logger, sandbo
 // a dead state here only lasts until the gateway reconnects).
 func (s *Service) setConnected(connected bool) {
 	s.connMu.Lock()
+	changed := s.connected != connected
 	s.connected = connected
 	s.connMu.Unlock()
+	if changed {
+		// stdout, not just the audit file: a silent discord outage
+		// (connected=false for days, zero log lines, found 2026-12-12)
+		// must be visible in the platform logs.
+		log.Printf("discord: gateway connected=%t", connected)
+	}
 }
 
 // IsConnected reports whether the Discord gateway session is currently open.
@@ -348,32 +356,51 @@ func (s *Service) Run(ctx context.Context) error {
 	s.runContext = ctx
 	s.mu.Unlock()
 
-	if err := s.discord.Open(); err != nil {
-		return fmt.Errorf("open Discord gateway: %w", err)
+	// Discord being down must never take the whole process with it:
+	// messenger/whatsapp keep running while the gateway connect retries
+	// with backoff (2026-12-12: process flapped on OOM and discord stayed
+	// silently disconnected; a hard return here would have crash-looped
+	// every platform instead).
+	backoff := 5 * time.Second
+	for {
+		err := s.discord.Open()
+		if err == nil {
+			break
+		}
+		log.Printf("discord: open gateway failed: %v (retrying in %s)", err, backoff)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Minute {
+			backoff *= 2
+		}
 	}
 	defer s.shutdown()
+	log.Printf("discord: gateway open")
 
 	user, err := s.discord.User("@me")
 	if err != nil {
-		return fmt.Errorf("fetch Discord identity: %w", err)
-	}
+		log.Printf("discord: fetch identity failed: %v (continuing without command sync)", err)
+	} else {
+		s.mu.Lock()
+		s.application = user.ID
+		s.mu.Unlock()
 
-	s.mu.Lock()
-	s.application = user.ID
-	s.mu.Unlock()
-
-	if s.cfg.SupportsDiscordApplicationCommands() {
-		if err := s.syncCommands(); err != nil {
-			return fmt.Errorf("sync slash commands: %w", err)
+		if s.cfg.SupportsDiscordApplicationCommands() {
+			if err := s.syncCommands(); err != nil {
+				log.Printf("discord: sync slash commands failed: %v (continuing)", err)
+			}
 		}
-	}
 
-	s.audit.Write("bot_connected", "", map[string]any{
-		"username": user.Username,
-		"user_id":  user.ID,
-		"guilds":   s.cfg.Discord.AllowedGuildIDs,
-		"allow_dm": s.cfg.Discord.AllowDirectMessages,
-	})
+		s.audit.Write("bot_connected", "", map[string]any{
+			"username": user.Username,
+			"user_id":  user.ID,
+			"guilds":   s.cfg.Discord.AllowedGuildIDs,
+			"allow_dm": s.cfg.Discord.AllowDirectMessages,
+		})
+	}
 
 	if s.cfg.HeartbeatEnabled() {
 		if err := os.MkdirAll(s.cfg.HeartbeatEventsDir(), 0o755); err != nil {
