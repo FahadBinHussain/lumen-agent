@@ -1806,3 +1806,21 @@ All merge work is additive (new internal packages + config fields) — no upstre
 files modified except `cmd/element-orion/main.go` (bridge wiring) and
 `internal/config/config.go` (new sections). Rebase/merge from upstream stays
 straightforward.
+
+## Exit node is Jarvis-owned, never hardcoded (2026-12-21)
+
+- Boot exit node comes from `$LUMEN_EXIT_NODE` in entrypoint.sh (may be
+  empty); runtime switches via secret-gated `POST /api/exit-node`
+  (`{"exit_node":"100.x.x.x"}` or `""`), GET returns current + all
+  tailnet peers with `exit_node_option`. `/api/health` carries
+  `exit_node` so the active egress is always labelled, never silent.
+- Jarvis (`apps/api/src/lumen-exit.ts` in the jarvis repo) ranks online
+  exit-capable devices every 60s and switches Lumen to the chain head;
+  dead current exit switches immediately, a better device must win 3
+  checks in a row (anti-flap). New devices join the chain dynamically.
+- Proven live 2026-12-21: exit sabotaged to offline laptop-main,
+  Jarvis restored desktop-main in ~3 minutes. Same-house devices share
+  one public IP, so chain order is about availability, not IP quality.
+- A device only enters the chain if it advertises an exit route AND is
+  approved in the tailnet admin; phones need "Run as exit node" enabled
+  in the Tailscale app first.
