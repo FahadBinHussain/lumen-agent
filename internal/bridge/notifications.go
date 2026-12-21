@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/skip2/go-qrcode"
@@ -127,8 +130,10 @@ func (s *Service) serveHTTP(ctx context.Context) error {
 			"goroutines":    runtime.NumGoroutine(),
 			"num_gc":        ms.NumGC,
 		}
+		payload["exit_node"] = currentExitNode()
 		json.NewEncoder(w).Encode(payload)
 	})
+	mux.HandleFunc("/api/exit-node", s.handleExitNode)
 	mux.HandleFunc("/api/debug/pprof/", func(w http.ResponseWriter, r *http.Request) {
 		// heap/goroutine profiles for the OOM leak hunt (2026-12-12:
 		// heap 323MB ten minutes after boot on a 512Mi instance).
@@ -624,6 +629,138 @@ func (s *Service) authenticated(r *http.Request) bool {
 		provided = strings.TrimSpace(provided[7:])
 	}
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
+}
+
+// Exit node state: Jarvis owns the choice (whichever of Fahad's devices
+// is online), Lumen only applies it. Boot value comes from
+// $LUMEN_EXIT_NODE via entrypoint.sh; runtime switches land here.
+// Nothing is hardcoded — empty means no exit node (messenger/whatsapp
+// egress direct and will likely be rejected until Jarvis picks one).
+var (
+	exitNodeMu    sync.RWMutex
+	exitNodeValue = strings.TrimSpace(os.Getenv("LUMEN_EXIT_NODE"))
+)
+
+func currentExitNode() string {
+	exitNodeMu.RLock()
+	defer exitNodeMu.RUnlock()
+	return exitNodeValue
+}
+
+func setExitNodeValue(v string) {
+	exitNodeMu.Lock()
+	exitNodeValue = v
+	exitNodeMu.Unlock()
+}
+
+// validExitNode accepts "" (clear) or a tailnet IPv4 (100.64.0.0/10).
+func validExitNode(v string) bool {
+	if v == "" {
+		return true
+	}
+	ip := net.ParseIP(v)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+// handleExitNode is Jarvis's switch: GET reports the current exit node,
+// POST {"exit_node":"100.x.x.x"} (or "" to clear) applies it live via
+// `tailscale set`, no restart. Strict secret gate like pprof — a
+// missing secret must never open this to the public internet.
+func (s *Service) handleExitNode(w http.ResponseWriter, r *http.Request) {
+	secret, err := s.cfg.ResolveBridgeNotificationsSecret()
+	if err != nil || strings.TrimSpace(secret) == "" || !s.authenticated(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodGet {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"exit_node": currentExitNode(),
+			"peers":     exitNodePeers(r.Context()),
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		ExitNode string `json:"exit_node"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	want := strings.TrimSpace(body.ExitNode)
+	if !validExitNode(want) {
+		http.Error(w, "exit_node must be a tailnet 100.64.0.0/10 IPv4 or empty", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/app/tailscale", "set", "--exit-node="+want).CombinedOutput()
+	if err != nil {
+		log.Printf("bridge: exit-node switch to %q failed: %v: %s", want, err, strings.TrimSpace(string(out)))
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":        false,
+			"exit_node": currentExitNode(),
+			"error":     strings.TrimSpace(string(out)),
+		})
+		return
+	}
+	setExitNodeValue(want)
+	log.Printf("bridge: exit node switched to %q by Jarvis", want)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"ok":        true,
+		"exit_node": want,
+	})
+}
+
+// exitNodePeers reports every tailnet peer Lumen can see, with whether
+// it offers itself as an exit node — Jarvis ranks the online,
+// exit-capable ones into the fallback chain from this (and its own
+// tailnet view). Empty list when tailscaled is not running.
+func exitNodePeers(ctx context.Context) []map[string]interface{} {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/app/tailscale", "status", "--json").Output()
+	if err != nil {
+		return []map[string]interface{}{}
+	}
+	var status struct {
+		Peer map[string]struct {
+			HostName       string   `json:"HostName"`
+			TailscaleIPs   []string `json:"TailscaleIPs"`
+			Online         bool     `json:"Online"`
+			OS             string   `json:"OS"`
+			ExitNodeOption bool     `json:"ExitNodeOption"`
+			ExitNode       bool     `json:"ExitNode"`
+		} `json:"Peer"`
+	}
+	if err := json.Unmarshal(out, &status); err != nil {
+		return []map[string]interface{}{}
+	}
+	peers := make([]map[string]interface{}, 0, len(status.Peer))
+	for _, p := range status.Peer {
+		ip := ""
+		if len(p.TailscaleIPs) > 0 {
+			ip = p.TailscaleIPs[0]
+		}
+		peers = append(peers, map[string]interface{}{
+			"hostname":         p.HostName,
+			"ip":               ip,
+			"online":           p.Online,
+			"os":               p.OS,
+			"exit_node_option": p.ExitNodeOption,
+			"exit_node_active": p.ExitNode,
+		})
+	}
+	return peers
 }
 
 // handleWhatsAppGroups lists the groups the whatsapp device has joined.
